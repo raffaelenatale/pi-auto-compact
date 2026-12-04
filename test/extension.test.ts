@@ -1,9 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import autoCompactExtension, { configFromEnv, thinkingForCompaction, DEFAULT_FOCUS, MAX_AUTO_RESUMES, REQUEST_EVENT, RESULT_EVENT, TOOL_GUIDELINES } from "../src/index.ts";
 
 // The extension reads its configuration from the environment: keep the tests independent of the caller's.
 for (const key of Object.keys(process.env)) if (key.startsWith("PI_AUTO_COMPACT")) delete process.env[key];
+// Sessions started by the tests sweep the stash directory: point it at a throwaway one, never the real agent dir.
+process.env.PI_CODING_AGENT_DIR = mkdtempSync(join(tmpdir(), "auto-compact-agent-"));
 
 /**
  * Minimal fake of the pi extension API and of an extension context. Like pi's
@@ -370,4 +375,47 @@ test("auto: after a failed automatic compaction it waits for the context to grow
 	usage.tokens = 201_000;
 	s.settle();
 	assert.equal(s.compactions.length, 3, "a successful compaction clears the hold");
+});
+
+test("prune: trimmed results are saved on disk and the stub names the file", () => {
+	const dir = mkdtempSync(join(tmpdir(), "auto-compact-ext-"));
+	const previous = process.env.PI_CODING_AGENT_DIR;
+	process.env.PI_CODING_AGENT_DIR = dir;
+	try {
+		const s = setup(0);
+		s.ctx.sessionManager = { getSessionId: () => "sess-42" };
+		const event = { type: "agent_before_settle", outcome: "completed", entries: [], context: { contextEntries: projected(30, 8000) } };
+		type Edit = { targetId: string; replacement: { content: Array<{ text: string }> } };
+		const edits: Edit[] = s.piHandlers.agent_before_settle(event, s.ctx).entries;
+		assert.ok(edits.length > 0);
+		for (const edit of edits) {
+			const file = join(dir, "prune-cache", "sess-42", `${edit.targetId}.txt`);
+			assert.ok(edit.replacement.content[0].text.includes(`Full output: ${file}`));
+			assert.equal(readFileSync(file, "utf8"), "x".repeat(8000));
+		}
+	} finally {
+		if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = previous;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("prune: with the stash switched off nothing is written and the stub says to re-run the tool", () => {
+	const dir = mkdtempSync(join(tmpdir(), "auto-compact-ext-"));
+	const previous = process.env.PI_CODING_AGENT_DIR;
+	process.env.PI_CODING_AGENT_DIR = dir;
+	process.env.PI_AUTO_COMPACT_PRUNE_STASH = "0";
+	try {
+		const s = setup(0);
+		s.ctx.sessionManager = { getSessionId: () => "sess-43" };
+		const event = { type: "agent_before_settle", outcome: "completed", entries: [], context: { contextEntries: projected(30, 8000) } };
+		const edits = s.piHandlers.agent_before_settle(event, s.ctx).entries;
+		assert.ok(edits[0].replacement.content[0].text.includes("Re-run the tool"));
+		assert.equal(existsSync(join(dir, "prune-cache")), false);
+	} finally {
+		delete process.env.PI_AUTO_COMPACT_PRUNE_STASH;
+		if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = previous;
+		rmSync(dir, { recursive: true, force: true });
+	}
 });

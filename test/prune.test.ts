@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { DEFAULT_PRUNE_CONFIG, planPrune, pruneConfigFromEnv, type ProjectedEntry, type PruneConfig } from "../src/prune.ts";
+import { buildStub, DEFAULT_PRUNE_CONFIG, planPrune, pruneConfigFromEnv, withStash, type ProjectedEntry, type PruneConfig } from "../src/prune.ts";
 
 const text = (n: number) => [{ type: "text", text: "x".repeat(n) }];
 const turn = (i: number, tool: string, chars: number, extra: { isError?: boolean } = {}): ProjectedEntry[] => [
@@ -52,4 +52,34 @@ test("pruneConfigFromEnv: switch and numeric overrides, junk falls back", () => 
 	assert.equal(pruneConfigFromEnv({ PI_AUTO_COMPACT_PRUNE_KEEP_TURNS: "3" }).keepTurns, 3);
 	assert.equal(pruneConfigFromEnv({ PI_AUTO_COMPACT_PRUNE_KEEP_TURNS: "abc" }).keepTurns, 6);
 	assert.equal(pruneConfigFromEnv({ PI_AUTO_COMPACT_PRUNE_TRIGGER: "" }).triggerTokens, 50_000);
+});
+
+test("pruneConfigFromEnv: the stash is on by default, can be switched off, keeps sessions for 14 days", () => {
+	assert.equal(pruneConfigFromEnv({}).stash, true);
+	assert.equal(pruneConfigFromEnv({}).stashDays, 14);
+	assert.equal(pruneConfigFromEnv({ PI_AUTO_COMPACT_PRUNE_STASH: "0" }).stash, false);
+	assert.equal(pruneConfigFromEnv({ PI_AUTO_COMPACT_PRUNE_STASH_DAYS: "3" }).stashDays, 3);
+});
+
+test("buildStub: names the stashed file when there is one, else tells to re-run the tool", () => {
+	const full = "y".repeat(1000);
+	assert.match(buildStub(full, "bash", 100), /Re-run the tool/);
+	const stub = buildStub(full, "bash", 100, "/tmp/agent/prune-cache/s/e.txt");
+	assert.match(stub, /Full output: \/tmp\/agent\/prune-cache\/s\/e\.txt/);
+	assert.ok(stub.startsWith("y".repeat(100) + "\n[… 900 more chars"));
+	assert.ok(stub.includes("removed from context"), "still recognised as pruned, so it is never trimmed twice");
+});
+
+test("withStash: saves the full output of each edit; a failed save keeps the plain stub", () => {
+	const plan = planPrune(session, cfg);
+	const saved: Record<string, string> = {};
+	const out = withStash(plan, cfg.headChars, (id, full) => {
+		if (id === plan.edits[0].targetId) return undefined;
+		saved[id] = full;
+		return `/stash/${id}.txt`;
+	});
+	assert.equal(out.edits.length, plan.edits.length);
+	assert.equal(out.edits[0].text, plan.edits[0].text, "failed save: nothing promised");
+	assert.match(out.edits[1].text, new RegExp(`Full output: /stash/${out.edits[1].targetId}\\.txt`));
+	assert.equal(saved[out.edits[1].targetId].length, 8000, "the whole original result is saved");
 });

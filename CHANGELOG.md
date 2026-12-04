@@ -2,6 +2,17 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.8.0] - 2026-12-04
+
+### Added
+
+- **Pruned tool output is kept on disk.** The full output of every result trimmed by pruning is written to `<agent dir>/prune-cache/<session id>/<entry id>.txt` (directories `0700`, files `0600`), and the note left in the context names the file: the model can `read` it instead of re-running a slow or side-effecting command. If the file cannot be written, the note says to re-run the tool as before. Sessions not modified for 14 days are deleted when a session starts. `PI_AUTO_COMPACT_PRUNE_STASH=0` keeps nothing on disk; `PI_AUTO_COMPACT_PRUNE_STASH_DAYS` changes the retention.
+- `/auto-compact status` reports where pruned output is kept and for how long.
+
+### Changed
+
+- The note left by pruning ends with `Full output: <path> (read it, or re-run the tool).` instead of `Re-run the tool if you need them.` when the output was kept.
+
 ## [0.7.1] - 2026-12-04
 
 ### Fixed
@@ -82,6 +93,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 - First release on GitHub Packages: `/auto-compact` command, `auto-compact:request` / `auto-compact:result` events, threshold and in-flight guards.
 
+[0.8.0]: https://github.com/raffaelenatale/pi-auto-compact/releases/tag/v0.8.0
 [0.7.1]: https://github.com/raffaelenatale/pi-auto-compact/releases/tag/v0.7.1
 [0.7.0]: https://github.com/raffaelenatale/pi-auto-compact/releases/tag/v0.7.0
 [0.6.0]: https://github.com/raffaelenatale/pi-auto-compact/releases/tag/v0.6.0

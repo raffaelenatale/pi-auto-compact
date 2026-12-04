@@ -26,7 +26,8 @@
  * /compact, with no abort error.
  */
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { pruneConfigFromEnv, planPrune } from "./prune.ts";
+import { pruneConfigFromEnv, planPrune, withStash } from "./prune.ts";
+import { createStash, defaultStashRoot, sweepStash } from "./stash.ts";
 
 export const REQUEST_EVENT = "auto-compact:request";
 export const RESULT_EVENT = "auto-compact:result";
@@ -208,6 +209,7 @@ export default function autoCompactExtension(pi: ExtensionAPI): void {
 		| undefined;
 	const config = configFromEnv(process.env);
 	const prune = pruneConfigFromEnv(process.env);
+	const stashRoot = defaultStashRoot(process.env);
 	let compacting = false;
 	/** Scheduled request; started on agent_settled, when no run is active. */
 	let pending: { request: CompactRequest; instructions?: string } | null = null;
@@ -341,7 +343,12 @@ export default function autoCompactExtension(pi: ExtensionAPI): void {
 	};
 
 	const on = (pi as any).on?.bind(pi) as ((name: string, handler: (event: any, ctx: any) => unknown) => unknown) | undefined;
-	for (const name of ["session_start", "turn_start", "turn_end"]) on?.(name, (_event, ctx) => remember(ctx));
+	// Old stashed outputs go when a session starts, so the directory does not grow without bound.
+	on?.("session_start", (_event, ctx) => {
+		remember(ctx);
+		if (prune.enabled && prune.stash) sweepStash(stashRoot, prune.stashDays);
+	});
+	for (const name of ["turn_start", "turn_end"]) on?.(name, (_event, ctx) => remember(ctx));
 	// A new run brings fresh usage figures: the pruning estimate no longer applies.
 	on?.("agent_start", (_event, ctx) => {
 		remember(ctx);
@@ -356,8 +363,10 @@ export default function autoCompactExtension(pi: ExtensionAPI): void {
 	on?.("agent_before_settle", (event, ctx) => {
 		remember(ctx);
 		if (!prune.enabled || event?.outcome !== "completed") return;
-		const plan = planPrune(event.context.contextEntries, prune);
+		let plan = planPrune(event.context.contextEntries, prune);
 		if (plan.edits.length === 0) return;
+		const stash = prune.stash ? createStash(stashRoot, ctx?.sessionManager?.getSessionId?.()) : undefined;
+		if (stash) plan = withStash(plan, prune.headChars, stash);
 		pruned = plan.savedTokens;
 		if (ctx?.hasUI) ctx.ui?.notify?.(`auto-compact: ${plan.edits.length} old tool results trimmed, ~${plan.savedTokens} of ~${plan.contextTokens} tokens`, "info");
 		const drafts = plan.edits.map((edit) => ({ type: "context_edit", targetId: edit.targetId, replacement: { content: [{ type: "text", text: edit.text }] } }));
@@ -397,7 +406,7 @@ export default function autoCompactExtension(pi: ExtensionAPI): void {
 					`context: ${usage.tokens ?? "?"} tokens of ${usage.window ?? "?"} (${usage.percent ?? "?"}%)`,
 					`compacts on its own at: ${auto === null ? "never for this window (pi's own overflow compaction applies)" : `${auto} tokens`}`,
 					`model-led checkpoints from: ${checkpoint === null ? "?" : `${checkpoint} tokens`}`,
-					`pruning old tool results: ${prune.enabled ? `from ~${prune.triggerTokens} tokens, keeping the last ${prune.keepTurns} turns` : "off"}`,
+					`pruning old tool results: ${prune.enabled ? `from ~${prune.triggerTokens} tokens, keeping the last ${prune.keepTurns} turns; full output ${prune.stash ? `kept in ${stashRoot} for ${prune.stashDays} days` : "not kept"}` : "off"}`,
 					`thinking while compacting: ${config.compactThinking ?? "unchanged"}`,
 				];
 				ctx?.ui?.notify?.(lines.join("\n"), "info");

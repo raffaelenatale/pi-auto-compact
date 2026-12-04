@@ -3,6 +3,8 @@
  * `context_edit` entries. Edits are persisted, so the prompt prefix is stable afterwards
  * (one cache rewrite per batch, not per turn). Nothing is touched below the trigger, inside
  * the last `keepTurns` assistant turns, or when a batch would save less than `minSavingTokens`.
+ * With `stash` on, the full output of every trimmed result is kept on disk (see stash.ts) and
+ * the stub names the file, so the model can `read` it instead of re-running the tool.
  */
 
 export interface PruneConfig {
@@ -17,6 +19,10 @@ export interface PruneConfig {
 	minSavingTokens: number;
 	/** Characters of the original result kept in the stub. */
 	headChars: number;
+	/** Keep the full output of trimmed results on disk and name the file in the stub. */
+	stash: boolean;
+	/** Stashed sessions older than this many days are deleted when a session starts. */
+	stashDays: number;
 }
 
 export const DEFAULT_PRUNE_CONFIG: PruneConfig = {
@@ -26,6 +32,8 @@ export const DEFAULT_PRUNE_CONFIG: PruneConfig = {
 	minChars: 2000,
 	minSavingTokens: 6000,
 	headChars: 400,
+	stash: true,
+	stashDays: 14,
 };
 
 /** Results of these tools are small, stateful or needed verbatim: never pruned. */
@@ -41,20 +49,25 @@ const KEEP_TOOLS: Record<string, true> = {
 };
 const MARKER = "removed from context by auto-compact";
 
-/** Reads `PI_AUTO_COMPACT_PRUNE` (`0`/`false` disables) and `PI_AUTO_COMPACT_PRUNE_{TRIGGER,KEEP_TURNS,MIN_CHARS,MIN_SAVING,HEAD}`. */
+/**
+ * Reads `PI_AUTO_COMPACT_PRUNE` (`0`/`false` disables), `PI_AUTO_COMPACT_PRUNE_{TRIGGER,KEEP_TURNS,MIN_CHARS,MIN_SAVING,HEAD}`,
+ * `PI_AUTO_COMPACT_PRUNE_STASH` (`0`/`false` keeps nothing on disk) and `PI_AUTO_COMPACT_PRUNE_STASH_DAYS`.
+ */
 export function pruneConfigFromEnv(env: Record<string, string | undefined>): PruneConfig {
 	const num = (key: string, fallback: number) => {
 		const n = Number(env[key]);
 		return env[key] !== undefined && env[key] !== "" && Number.isFinite(n) && n >= 0 ? n : fallback;
 	};
-	const flag = env.PI_AUTO_COMPACT_PRUNE?.trim().toLowerCase();
+	const off = (key: string) => ["0", "false"].includes(env[key]?.trim().toLowerCase() ?? "");
 	return {
-		enabled: flag !== "0" && flag !== "false",
+		enabled: !off("PI_AUTO_COMPACT_PRUNE"),
 		triggerTokens: num("PI_AUTO_COMPACT_PRUNE_TRIGGER", DEFAULT_PRUNE_CONFIG.triggerTokens),
 		keepTurns: num("PI_AUTO_COMPACT_PRUNE_KEEP_TURNS", DEFAULT_PRUNE_CONFIG.keepTurns),
 		minChars: num("PI_AUTO_COMPACT_PRUNE_MIN_CHARS", DEFAULT_PRUNE_CONFIG.minChars),
 		minSavingTokens: num("PI_AUTO_COMPACT_PRUNE_MIN_SAVING", DEFAULT_PRUNE_CONFIG.minSavingTokens),
 		headChars: num("PI_AUTO_COMPACT_PRUNE_HEAD", DEFAULT_PRUNE_CONFIG.headChars),
+		stash: !off("PI_AUTO_COMPACT_PRUNE_STASH"),
+		stashDays: num("PI_AUTO_COMPACT_PRUNE_STASH_DAYS", DEFAULT_PRUNE_CONFIG.stashDays),
 	};
 }
 
@@ -66,10 +79,26 @@ export interface ProjectedEntry {
 	messages: Array<{ role?: string; content?: unknown }>;
 }
 
+export interface PruneEdit {
+	targetId: string;
+	/** Replacement text for the tool result. */
+	text: string;
+	/** The original, full text of the result. */
+	full: string;
+	toolName?: string;
+}
+
 export interface PrunePlan {
-	edits: Array<{ targetId: string; text: string }>;
+	edits: PruneEdit[];
 	savedTokens: number;
 	contextTokens: number;
+}
+
+/** The replacement text: a head of the output and a note, naming the stashed file when there is one. */
+export function buildStub(full: string, toolName: string | undefined, headChars: number, path?: string): string {
+	const dropped = full.length - headChars;
+	const where = path ? `Full output: ${path} (read it, or re-run the tool).` : "Re-run the tool if you need them.";
+	return `${full.slice(0, headChars)}\n[… ${dropped} more chars (~${Math.round(dropped / 4)} tokens) of this ${toolName ?? "tool"} result ${MARKER}. ${where}]`;
 }
 
 /** Pure planner: which entries to replace, given the projected context. */
@@ -96,7 +125,7 @@ export function planPrune(entries: ProjectedEntry[], config: PruneConfig): Prune
 	}
 	if (cut <= 0) return none;
 
-	const edits: PrunePlan["edits"] = [];
+	const edits: PruneEdit[] = [];
 	let savedChars = 0;
 	for (let i = 0; i < cut; i++) {
 		const { sourceEntry: source, messages } = entries[i];
@@ -107,11 +136,21 @@ export function planPrune(entries: ProjectedEntry[], config: PruneConfig): Prune
 		if (!Array.isArray(content) || content.some((b: Block) => b?.type !== "text")) continue; // images etc.
 		const full = content.map((b: Block) => b.text ?? "").join("\n");
 		if (full.length < config.minChars || full.includes(MARKER)) continue;
-		const dropped = full.length - config.headChars;
-		const text = `${full.slice(0, config.headChars)}\n[… ${dropped} more chars (~${Math.round(dropped / 4)} tokens) of this ${message.toolName ?? "tool"} result ${MARKER}. Re-run the tool if you need them.]`;
-		edits.push({ targetId: source.id, text });
+		const text = buildStub(full, message.toolName, config.headChars);
+		edits.push({ targetId: source.id, text, full, toolName: message.toolName });
 		savedChars += full.length - text.length;
 	}
 	const savedTokens = Math.round(savedChars / 4);
 	return savedTokens >= config.minSavingTokens ? { edits, savedTokens, contextTokens } : none;
+}
+
+/** Saves each edit's full output through `stash` (which returns the file path, or `undefined` on failure) and names the file in its stub. */
+export function withStash(plan: PrunePlan, headChars: number, stash: (id: string, full: string) => string | undefined): PrunePlan {
+	return {
+		...plan,
+		edits: plan.edits.map((edit) => {
+			const path = stash(edit.targetId, edit.full);
+			return path ? { ...edit, text: buildStub(edit.full, edit.toolName, headChars, path) } : edit;
+		}),
+	};
 }
