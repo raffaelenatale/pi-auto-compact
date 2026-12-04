@@ -2,6 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import autoCompactExtension, { configFromEnv, thinkingForCompaction, DEFAULT_FOCUS, MAX_AUTO_RESUMES, REQUEST_EVENT, RESULT_EVENT, TOOL_GUIDELINES } from "../src/index.ts";
 
+// The extension reads its configuration from the environment: keep the tests independent of the caller's.
+for (const key of Object.keys(process.env)) if (key.startsWith("PI_AUTO_COMPACT")) delete process.env[key];
+
 /**
  * Minimal fake of the pi extension API and of an extension context. Like pi's
  * real event bus, `events` handlers receive only the payload, never a context.
@@ -347,4 +350,24 @@ test("prune: tokens just trimmed are not counted when deciding to compact automa
 	s.piHandlers.agent_start({ type: "agent_start" }, s.ctx);
 	s.settle();
 	assert.equal(s.compactions.length, 1, "a fresh figure above the point compacts");
+});
+
+test("auto: after a failed automatic compaction it waits for the context to grow before retrying", () => {
+	const usage = { tokens: 250_000, contextWindow: 1_000_000 };
+	const s = setup(0, { usage });
+	s.settle();
+	assert.equal(s.compactions.length, 1);
+	s.compactions[0].onError(new Error("Nothing to compact"));
+	s.settle();
+	assert.equal(s.compactions.length, 1, "no immediate retry");
+	usage.tokens = 270_000;
+	s.settle();
+	assert.equal(s.compactions.length, 1, "growth below the margin");
+	usage.tokens = 276_000;
+	s.settle();
+	assert.equal(s.compactions.length, 2, "grew past the margin");
+	s.compactions[1].onComplete({});
+	usage.tokens = 201_000;
+	s.settle();
+	assert.equal(s.compactions.length, 3, "a successful compaction clears the hold");
 });

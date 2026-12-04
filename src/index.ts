@@ -32,6 +32,8 @@ export const REQUEST_EVENT = "auto-compact:request";
 export const RESULT_EVENT = "auto-compact:result";
 /** Automatic resumes allowed without user input in between (loop guard). */
 export const MAX_AUTO_RESUMES = 3;
+/** Context growth required before retrying an automatic compaction that failed. */
+export const AUTO_RETRY_MARGIN_TOKENS = 25_000;
 
 /** Thinking levels from lowest to highest. */
 export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
@@ -213,6 +215,8 @@ export default function autoCompactExtension(pi: ExtensionAPI): void {
 	let resumes = 0;
 	/** Estimated tokens just trimmed by pruning: pi's usage figure only catches up on the next response. */
 	let pruned = 0;
+	/** After a failed automatic compaction: no new attempt until the context reaches this many tokens. */
+	let autoHold = 0;
 	/**
 	 * pi's event bus passes only the payload, never a context: keep the latest
 	 * context seen by lifecycle handlers for requests coming from other extensions.
@@ -309,6 +313,7 @@ export default function autoCompactExtension(pi: ExtensionAPI): void {
 			announce({ status: "error", reason: request.reason, detail });
 			// The caller has already returned: surface late failures to the user.
 			if (ctx?.hasUI) ctx.ui?.notify?.(`auto-compact: compaction failed (${detail})`, "warning");
+			if (request.source === "auto") autoHold = (usageOf(ctx).tokens ?? 0) + AUTO_RETRY_MARGIN_TOKENS;
 			return detail;
 		};
 		compacting = true;
@@ -324,6 +329,7 @@ export default function autoCompactExtension(pi: ExtensionAPI): void {
 				onComplete: () => {
 					restoreThinking();
 					compacting = false;
+					autoHold = 0;
 					announce({ status: "compacted", reason: request.reason, ...resume(request, ctx) });
 				},
 				onError: failAndRestore,
@@ -368,8 +374,10 @@ export default function autoCompactExtension(pi: ExtensionAPI): void {
 		}
 		// Past the automatic compaction point: compact on our own (the agent is idle here).
 		if (event?.aborted || compacting) return;
+		const usage = usageOf(ctx);
+		if (usage.tokens !== null && usage.tokens < autoHold) return;
 		const auto: CompactRequest = { reason: "automatic compaction point reached", source: "auto" };
-		if (decide(auto, config, usageOf(ctx), false).action === "compact") handle(auto, ctx);
+		if (decide(auto, config, usage, false).action === "compact") handle(auto, ctx);
 	});
 
 	events?.on(REQUEST_EVENT, (data: any) => handle(data ?? {}, lastCtx));

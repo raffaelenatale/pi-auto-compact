@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.7.1] - 2026-12-04
+
+### Fixed
+
+- A failed automatic compaction (for example pi's "Nothing to compact") was retried, and notified, on every `agent_settled`. It now waits until the context has grown by 25k tokens (`AUTO_RETRY_MARGIN_TOKENS`), and a successful compaction clears the wait.
+
 ## [0.7.0] - 2026-12-04
 
 ### Added
@@ -76,6 +82,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 - First release on GitHub Packages: `/auto-compact` command, `auto-compact:request` / `auto-compact:result` events, threshold and in-flight guards.
 
+[0.7.1]: https://github.com/raffaelenatale/pi-auto-compact/releases/tag/v0.7.1
 [0.7.0]: https://github.com/raffaelenatale/pi-auto-compact/releases/tag/v0.7.0
 [0.6.0]: https://github.com/raffaelenatale/pi-auto-compact/releases/tag/v0.6.0
 [0.5.0]: https://github.com/raffaelenatale/pi-auto-compact/releases/tag/v0.5.0
