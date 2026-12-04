@@ -2,6 +2,23 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.7.0] - 2026-12-04
+
+### Added
+
+- **Automatic compaction by token count.** When the agent settles with the context at or above `PI_AUTO_COMPACT_AUTO_TOKENS` (default `200k`; `0` turns it off; `200k`/`1m` suffixes accepted), the extension compacts on its own with pi's native summary prompt. Only windows larger than that are compacted automatically: a 1M window is compacted at 200k tokens, a 128k window is left to pi's own overflow compaction and to pruning.
+- **Pruning of old tool results.** At the end of each run, results older than the last 6 assistant turns, longer than 2000 characters and not from stateful tools (`replace`, `insert`, `edit`, `write`, `manage_todo_list`, …) are replaced by a 400-character head and a note, through pi's append-only `context_edit` entries. Edits are persisted, so the cache prefix stays stable afterwards. Active from ~50k context tokens, and only when a batch saves at least ~6k tokens. Tunable with `PI_AUTO_COMPACT_PRUNE{,_TRIGGER,_KEEP_TURNS,_MIN_CHARS,_MIN_SAVING,_HEAD}`; `PI_AUTO_COMPACT_PRUNE=0` disables it.
+- `PI_AUTO_COMPACT_CHECKPOINT_TOKENS` (default `80k`): model-led checkpoint compactions (the `auto_compact` tool, event requests without `force`) are allowed from this many tokens, or from `PI_AUTO_COMPACT_THRESHOLD`% of the window if that is lower.
+- `/auto-compact status` reports the automatic and checkpoint points for the current window, and the pruning settings.
+
+### Changed
+
+- `decide()` takes a `ContextUsageInfo` (`{ tokens, window, percent }`) instead of a bare percentage; without a window or token count only checkpoint requests fall back to the percentage.
+
+### Fixed
+
+- `mergeConfig` typing: `compactThinking` could be assigned `undefined`.
+
 ## [0.6.0] - 2026-10-16
 
 ### Added
@@ -59,6 +76,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 - First release on GitHub Packages: `/auto-compact` command, `auto-compact:request` / `auto-compact:result` events, threshold and in-flight guards.
 
+[0.7.0]: https://github.com/raffaelenatale/pi-auto-compact/releases/tag/v0.7.0
+[0.6.0]: https://github.com/raffaelenatale/pi-auto-compact/releases/tag/v0.6.0
 [0.5.0]: https://github.com/raffaelenatale/pi-auto-compact/releases/tag/v0.5.0
 [0.4.0]: https://github.com/raffaelenatale/pi-auto-compact/releases/tag/v0.4.0
 [0.3.0]: https://github.com/raffaelenatale/pi-auto-compact/releases/tag/v0.3.0

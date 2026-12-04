@@ -6,7 +6,10 @@ import autoCompactExtension, { configFromEnv, thinkingForCompaction, DEFAULT_FOC
  * Minimal fake of the pi extension API and of an extension context. Like pi's
  * real event bus, `events` handlers receive only the payload, never a context.
  */
-function setup(usagePercent: number | null = 80, { idle = true, started = true, thinking = "high" as string } = {}) {
+function setup(
+	usagePercent: number | null = 80,
+	{ idle = true, started = true, thinking = "high" as string, usage = undefined as { tokens: number | null; contextWindow: number } | undefined } = {},
+) {
 	const levels: string[] = [thinking];
 	const commands: Record<string, any> = {};
 	const tools: Record<string, any> = {};
@@ -33,7 +36,8 @@ function setup(usagePercent: number | null = 80, { idle = true, started = true, 
 	const ctx = {
 		hasUI: true,
 		ui: { notify: (text: string) => notices.push(text) },
-		getContextUsage: () => (usagePercent === null ? undefined : { percent: usagePercent }),
+		getContextUsage: () =>
+			usage ? { ...usage, percent: usage.tokens === null ? null : (usage.tokens / usage.contextWindow) * 100 } : usagePercent === null ? undefined : { percent: usagePercent },
 		compact: (options: any) => compactions.push(options),
 		idle,
 		isIdle: () => ctx.idle,
@@ -46,7 +50,7 @@ function setup(usagePercent: number | null = 80, { idle = true, started = true, 
 	};
 	const request = (data: any) => handlers[REQUEST_EVENT](data);
 	const userInput = (source = "interactive") => piHandlers.input?.({ type: "input", text: "hi", source }, ctx);
-	return { levels, commands, tools, handlers, sent, messages, emitted, compactions, notices, ctx, settle, request, userInput };
+	return { levels, commands, tools, handlers, piHandlers, sent, messages, emitted, compactions, notices, ctx, settle, request, userInput };
 }
 
 test("/auto-compact <focus> asks the agent to write the prompt and call the tool", async () => {
@@ -266,4 +270,81 @@ test("compaction does not restore over a level the user changed meanwhile", () =
 	s.levels.push("medium");
 	s.compactions[0].onComplete({});
 	assert.deepEqual(s.levels, ["high", "low", "medium"]);
+});
+
+test("auto: compacts on its own when the agent settles past the automatic point of a large window", () => {
+	const s = setup(0, { usage: { tokens: 250_000, contextWindow: 1_000_000 } });
+	s.settle();
+	assert.equal(s.compactions.length, 1);
+	assert.equal(s.compactions[0].customInstructions, undefined, "uses pi's native summary prompt");
+});
+
+test("auto: below the point, on a small window, aborted, or switched off, nothing is compacted", () => {
+	const below = setup(0, { usage: { tokens: 150_000, contextWindow: 1_000_000 } });
+	below.settle();
+	assert.equal(below.compactions.length, 0);
+	const small = setup(0, { usage: { tokens: 120_000, contextWindow: 128_000 } });
+	small.settle();
+	assert.equal(small.compactions.length, 0, "a 128k window is left to pi's own compaction");
+	const unknown = setup(0, { usage: { tokens: null, contextWindow: 1_000_000 } });
+	unknown.settle();
+	assert.equal(unknown.compactions.length, 0, "no token figure right after a compaction");
+	const aborted = setup(0, { usage: { tokens: 250_000, contextWindow: 1_000_000 } });
+	aborted.ctx.idle = true;
+	aborted.piHandlers.agent_settled({ type: "agent_settled", aborted: true }, aborted.ctx);
+	assert.equal(aborted.compactions.length, 0);
+	process.env.PI_AUTO_COMPACT_AUTO_TOKENS = "0";
+	try {
+		const off = setup(0, { usage: { tokens: 250_000, contextWindow: 1_000_000 } });
+		off.settle();
+		assert.equal(off.compactions.length, 0);
+	} finally {
+		delete process.env.PI_AUTO_COMPACT_AUTO_TOKENS;
+	}
+});
+
+test("auto: status reports the points for the current window", async () => {
+	const s = setup(0, { usage: { tokens: 90_000, contextWindow: 1_000_000 } });
+	await s.commands["auto-compact"].handler("status", s.ctx);
+	assert.match(s.notices[0], /compacts on its own at: 200000 tokens/);
+	assert.match(s.notices[0], /checkpoints from: 80000 tokens/);
+	const small = setup(0, { usage: { tokens: 50_000, contextWindow: 128_000 } });
+	await small.commands["auto-compact"].handler("status", small.ctx);
+	assert.match(small.notices[0], /never for this window/);
+});
+
+function projected(turns: number, chars: number) {
+	return [...Array(turns).keys()].flatMap((i) => [
+		{ sourceEntry: { id: `a${i}`, type: "message", message: { role: "assistant" } }, messages: [{ role: "assistant", content: [{ type: "text", text: "ok" }] }] },
+		{ sourceEntry: { id: `t${i}`, type: "message", message: { role: "toolResult", toolName: "bash" } }, messages: [{ role: "toolResult", content: [{ type: "text", text: "x".repeat(chars) }] }] },
+	]);
+}
+
+test("prune: at the end of a run old large results are replaced through context_edit entries", () => {
+	const s = setup(0);
+	const event = { type: "agent_before_settle", outcome: "completed", entries: [], context: { contextEntries: projected(30, 8000) } };
+	const result = s.piHandlers.agent_before_settle(event, s.ctx);
+	assert.ok(result.entries.length > 0);
+	type Edit = { type: string; targetId: string; replacement: { content: Array<{ text: string }> } };
+	const edits: Edit[] = result.entries;
+	assert.ok(edits.every((e) => e.type === "context_edit" && e.replacement.content[0].text.includes("removed from context")));
+	assert.ok(!edits.some((e) => Number(e.targetId.slice(1)) >= 24), "the last 6 turns are untouched");
+	assert.match(s.notices.at(-1) ?? "", /old tool results trimmed/);
+});
+
+test("prune: skipped for aborted or failed runs and small contexts", () => {
+	const s = setup(0);
+	const big = { entries: [], context: { contextEntries: projected(30, 8000) } };
+	assert.equal(s.piHandlers.agent_before_settle({ ...big, outcome: "aborted" }, s.ctx), undefined);
+	assert.equal(s.piHandlers.agent_before_settle({ type: "agent_before_settle", outcome: "completed", entries: [], context: { contextEntries: projected(30, 100) } }, s.ctx), undefined);
+});
+
+test("prune: tokens just trimmed are not counted when deciding to compact automatically", () => {
+	const s = setup(0, { usage: { tokens: 205_000, contextWindow: 1_000_000 } });
+	s.piHandlers.agent_before_settle({ type: "agent_before_settle", outcome: "completed", entries: [], context: { contextEntries: projected(30, 8000) } }, s.ctx);
+	s.settle();
+	assert.equal(s.compactions.length, 0, "pi's figure is stale until the next response");
+	s.piHandlers.agent_start({ type: "agent_start" }, s.ctx);
+	s.settle();
+	assert.equal(s.compactions.length, 1, "a fresh figure above the point compacts");
 });

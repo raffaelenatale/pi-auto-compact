@@ -1,7 +1,7 @@
 {
   "name": "@raffaelenatale/pi-auto-compact",
-  "version": "0.6.0",
-  "description": "Agent-written context compaction for pi at logical checkpoints",
+  "version": "0.7.0",
+  "description": "Context compaction for pi: automatic by token count, agent-written checkpoints, and pruning of stale tool results",
   "keywords": [
     "pi-package",
     "pi",

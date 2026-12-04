@@ -25,7 +25,8 @@
  * `agent_settled`, when the agent is idle — the same clean state as the native
  * /compact, with no abort error.
  */
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { pruneConfigFromEnv, planPrune } from "./prune.ts";
 
 export const REQUEST_EVENT = "auto-compact:request";
 export const RESULT_EVENT = "auto-compact:result";
@@ -38,8 +39,19 @@ export type ThinkingSetting = (typeof THINKING_LEVELS)[number];
 
 export interface AutoCompactConfig {
 	enabled: boolean;
-	/** Unforced requests compact only at or above this context usage (%). */
+	/** Ceiling, as % of the context window, for the checkpoint point (see `checkpointTokens`). */
 	thresholdPercent: number;
+	/**
+	 * Unforced, model-led checkpoint compactions (the `auto_compact` tool, event requests) run
+	 * from this many context tokens, or from `thresholdPercent` of the window if that is lower.
+	 */
+	checkpointTokens: number;
+	/**
+	 * Context tokens at which the extension compacts on its own when the agent is idle; 0 turns it off.
+	 * Windows no larger than this are never compacted automatically: pi's own overflow compaction
+	 * covers them, and pruning keeps their context small.
+	 */
+	autoTokens: number;
 	/**
 	 * Thinking level cap while compacting, or `null` to keep the session's level.
 	 * pi gives the summary a small output budget and thinking counts against it:
@@ -51,6 +63,8 @@ export interface AutoCompactConfig {
 export const DEFAULT_CONFIG: AutoCompactConfig = {
 	enabled: true,
 	thresholdPercent: 60,
+	checkpointTokens: 80_000,
+	autoTokens: 200_000,
 	compactThinking: "low",
 };
 
@@ -75,28 +89,59 @@ export interface CompactRequest {
 
 export type Decision = { action: "compact" | "skip" | "busy"; detail: string; instructions?: string };
 
+/** What pi reports about the context; any field may be unknown (e.g. right after a compaction). */
+export interface ContextUsageInfo {
+	tokens: number | null;
+	window: number | null;
+	percent: number | null;
+}
+
+const kilo = (n: number) => `${Math.round(n / 1000)}k`;
+
+/** Context tokens from which a model-led checkpoint compaction is allowed for this window. */
+export function checkpointPoint(window: number, config: AutoCompactConfig): number {
+	return Math.min(config.checkpointTokens, Math.floor((window * config.thresholdPercent) / 100));
+}
+
+/** Context tokens at which the extension compacts on its own, or `null` when it never does for this window. */
+export function autoPoint(window: number, config: AutoCompactConfig): number | null {
+	return config.autoTokens > 0 && window > config.autoTokens ? config.autoTokens : null;
+}
+
 /** Pure decision: should this request compact given usage and in-flight state? */
 export function decide(
 	request: CompactRequest,
 	config: AutoCompactConfig,
-	usagePercent: number | null,
+	usage: ContextUsageInfo,
 	compacting: boolean,
 ): Decision {
 	const instructions = request.instructions?.trim() || undefined;
 	if (compacting) return { action: "busy", detail: "a compaction is already in flight", instructions };
 	if (!config.enabled) return { action: "skip", detail: "auto-compact is disabled", instructions };
-	const forced = request.force ?? Boolean(instructions);
-	if (!forced) {
-		if (usagePercent === null) return { action: "skip", detail: "context usage unknown", instructions };
-		if (usagePercent < config.thresholdPercent) {
-			return {
-				action: "skip",
-				detail: `context usage ${usagePercent}% below threshold ${config.thresholdPercent}%`,
-				instructions,
-			};
+	if (request.force ?? Boolean(instructions)) return { action: "compact", detail: "", instructions };
+	const automatic = request.source === "auto";
+	if (usage.tokens !== null && usage.window !== null) {
+		const point = automatic ? autoPoint(usage.window, config) : checkpointPoint(usage.window, config);
+		if (point === null) return { action: "skip", detail: `${kilo(usage.window)} window: left to pi's own compaction`, instructions };
+		if (usage.tokens < point) {
+			return { action: "skip", detail: `context ${kilo(usage.tokens)} tokens below threshold ${kilo(point)}`, instructions };
 		}
+		return { action: "compact", detail: "", instructions };
+	}
+	// Window or token count unknown: only a checkpoint request may fall back to the percentage.
+	if (automatic || usage.percent === null) return { action: "skip", detail: "context usage unknown", instructions };
+	if (usage.percent < config.thresholdPercent) {
+		return { action: "skip", detail: `context usage ${usage.percent}% below threshold ${config.thresholdPercent}%`, instructions };
 	}
 	return { action: "compact", detail: "", instructions };
+}
+
+/** Parses a token count: `200000`, `200k`, `1m`. Returns `undefined` for anything else. */
+export function parseTokens(raw: string | undefined): number | undefined {
+	const match = /^(\d+(?:\.\d+)?)\s*([km])?$/i.exec(raw?.trim() ?? "");
+	if (!match) return undefined;
+	const scale = { k: 1_000, m: 1_000_000 }[match[2]?.toLowerCase() as "k" | "m"] ?? 1;
+	return Math.round(Number(match[1]) * scale);
 }
 
 export function mergeConfig(base: AutoCompactConfig, overrides: Partial<AutoCompactConfig> | undefined): AutoCompactConfig {
@@ -106,13 +151,23 @@ export function mergeConfig(base: AutoCompactConfig, overrides: Partial<AutoComp
 	if (typeof overrides.thresholdPercent === "number" && Number.isFinite(overrides.thresholdPercent)) {
 		merged.thresholdPercent = Math.min(100, Math.max(0, overrides.thresholdPercent));
 	}
+	if (typeof overrides.checkpointTokens === "number" && Number.isFinite(overrides.checkpointTokens)) {
+		merged.checkpointTokens = Math.max(0, Math.floor(overrides.checkpointTokens));
+	}
+	if (typeof overrides.autoTokens === "number" && Number.isFinite(overrides.autoTokens)) {
+		merged.autoTokens = Math.max(0, Math.floor(overrides.autoTokens));
+	}
 	if (overrides.compactThinking === null || THINKING_LEVELS.includes(overrides.compactThinking as ThinkingSetting)) {
-		merged.compactThinking = overrides.compactThinking;
+		merged.compactThinking = overrides.compactThinking ?? null;
 	}
 	return merged;
 }
 
-/** Reads `PI_AUTO_COMPACT`, `PI_AUTO_COMPACT_THRESHOLD` and `PI_AUTO_COMPACT_THINKING` (a level, or `keep`). */
+/**
+ * Reads `PI_AUTO_COMPACT` (`0`/`false` disables), `PI_AUTO_COMPACT_THRESHOLD` (%),
+ * `PI_AUTO_COMPACT_CHECKPOINT_TOKENS`, `PI_AUTO_COMPACT_AUTO_TOKENS` (0 = never on its own; `200k`, `1m` accepted)
+ * and `PI_AUTO_COMPACT_THINKING` (a level, or `keep`).
+ */
 export function configFromEnv(env: Record<string, string | undefined>): AutoCompactConfig {
 	const flag = env.PI_AUTO_COMPACT?.trim().toLowerCase();
 	const thinking = env.PI_AUTO_COMPACT_THINKING?.trim().toLowerCase();
@@ -120,6 +175,8 @@ export function configFromEnv(env: Record<string, string | undefined>): AutoComp
 		compactThinking: thinking === "keep" ? null : (thinking as ThinkingSetting | undefined),
 		enabled: flag === "0" || flag === "false" ? false : undefined,
 		thresholdPercent: env.PI_AUTO_COMPACT_THRESHOLD ? Number(env.PI_AUTO_COMPACT_THRESHOLD) : undefined,
+		checkpointTokens: parseTokens(env.PI_AUTO_COMPACT_CHECKPOINT_TOKENS),
+		autoTokens: parseTokens(env.PI_AUTO_COMPACT_AUTO_TOKENS),
 	});
 }
 
@@ -148,11 +205,14 @@ export default function autoCompactExtension(pi: ExtensionAPI): void {
 		| { on(name: string, handler: (data: any) => void): any; emit(name: string, data: unknown): void }
 		| undefined;
 	const config = configFromEnv(process.env);
+	const prune = pruneConfigFromEnv(process.env);
 	let compacting = false;
 	/** Scheduled request; started on agent_settled, when no run is active. */
 	let pending: { request: CompactRequest; instructions?: string } | null = null;
 	/** Automatic resumes since the last user input (loop guard). */
 	let resumes = 0;
+	/** Estimated tokens just trimmed by pruning: pi's usage figure only catches up on the next response. */
+	let pruned = 0;
 	/**
 	 * pi's event bus passes only the payload, never a context: keep the latest
 	 * context seen by lifecycle handlers for requests coming from other extensions.
@@ -160,6 +220,15 @@ export default function autoCompactExtension(pi: ExtensionAPI): void {
 	let lastCtx: any = null;
 	const remember = (ctx: any) => {
 		if (ctx && typeof ctx === "object") lastCtx = ctx;
+	};
+
+	/** Context usage as pi reports it, minus what pruning has just trimmed. */
+	const usageOf = (ctx?: ExtensionContext | null): ContextUsageInfo => {
+		const usage = ctx?.getContextUsage?.();
+		const tokens = typeof usage?.tokens === "number" ? Math.max(0, usage.tokens - pruned) : null;
+		const window = typeof usage?.contextWindow === "number" && usage.contextWindow > 0 ? usage.contextWindow : null;
+		const percent = tokens !== null && window !== null ? Math.round((tokens * 1000) / window) / 10 : typeof usage?.percent === "number" ? usage.percent : null;
+		return { tokens, window, percent };
 	};
 
 	const announce = (payload: { status: string; reason?: string; detail?: string; resumed?: boolean }) => {
@@ -176,9 +245,7 @@ export default function autoCompactExtension(pi: ExtensionAPI): void {
 	 * busy: ctx.compact() would abort the active run.
 	 */
 	const handle = (request: CompactRequest, ctx: any, deferred = false): Outcome => {
-		const usage = typeof ctx?.getContextUsage === "function" ? ctx.getContextUsage() : undefined;
-		const percent = typeof usage?.percent === "number" ? usage.percent : null;
-		const decision = decide(request, config, percent, compacting || pending !== null);
+		const decision = decide(request, config, usageOf(ctx), compacting || pending !== null);
 		if (decision.action !== "compact") {
 			announce({ status: decision.action === "busy" ? "busy" : "skipped", reason: request.reason, detail: decision.detail });
 			return { status: decision.action, detail: decision.detail };
@@ -268,19 +335,41 @@ export default function autoCompactExtension(pi: ExtensionAPI): void {
 	};
 
 	const on = (pi as any).on?.bind(pi) as ((name: string, handler: (event: any, ctx: any) => unknown) => unknown) | undefined;
-	for (const name of ["session_start", "agent_start", "turn_start", "turn_end"]) on?.(name, (_event, ctx) => remember(ctx));
+	for (const name of ["session_start", "turn_start", "turn_end"]) on?.(name, (_event, ctx) => remember(ctx));
+	// A new run brings fresh usage figures: the pruning estimate no longer applies.
+	on?.("agent_start", (_event, ctx) => {
+		remember(ctx);
+		pruned = 0;
+	});
 	// A real user message re-arms the automatic resumes.
 	on?.("input", (event, ctx) => {
 		remember(ctx);
 		if (event?.source !== "extension") resumes = 0;
 	});
-	// The agent is idle here: compacting cannot abort a run.
-	on?.("agent_settled", (_event, ctx) => {
+	// End of a run: trim old, large tool results with persistent context edits (see prune.ts).
+	on?.("agent_before_settle", (event, ctx) => {
 		remember(ctx);
-		if (!pending) return;
-		const { request, instructions } = pending;
-		pending = null;
-		start(request, instructions, ctx);
+		if (!prune.enabled || event?.outcome !== "completed") return;
+		const plan = planPrune(event.context.contextEntries, prune);
+		if (plan.edits.length === 0) return;
+		pruned = plan.savedTokens;
+		if (ctx?.hasUI) ctx.ui?.notify?.(`auto-compact: ${plan.edits.length} old tool results trimmed, ~${plan.savedTokens} of ~${plan.contextTokens} tokens`, "info");
+		const drafts = plan.edits.map((edit) => ({ type: "context_edit", targetId: edit.targetId, replacement: { content: [{ type: "text", text: edit.text }] } }));
+		return { entries: [...event.entries, ...drafts] };
+	});
+	// The agent is idle here: compacting cannot abort a run.
+	on?.("agent_settled", (event, ctx) => {
+		remember(ctx);
+		if (pending) {
+			const { request, instructions } = pending;
+			pending = null;
+			start(request, instructions, ctx);
+			return;
+		}
+		// Past the automatic compaction point: compact on our own (the agent is idle here).
+		if (event?.aborted || compacting) return;
+		const auto: CompactRequest = { reason: "automatic compaction point reached", source: "auto" };
+		if (decide(auto, config, usageOf(ctx), false).action === "compact") handle(auto, ctx);
 	});
 
 	events?.on(REQUEST_EVENT, (data: any) => handle(data ?? {}, lastCtx));
@@ -292,10 +381,15 @@ export default function autoCompactExtension(pi: ExtensionAPI): void {
 			remember(ctx);
 			const arg = String(rawArgs ?? "").trim();
 			if (arg === "status") {
-				const usage = ctx?.getContextUsage?.();
+				const usage = usageOf(ctx);
+				const auto = usage.window !== null ? autoPoint(usage.window, config) : null;
+				const checkpoint = usage.window !== null ? checkpointPoint(usage.window, config) : null;
 				const lines = [
 					`auto-compact: ${config.enabled ? "enabled" : "disabled"}`,
-					`threshold for the model's own compactions: ${config.thresholdPercent}% (current: ${usage?.percent ?? "?"}%)`,
+					`context: ${usage.tokens ?? "?"} tokens of ${usage.window ?? "?"} (${usage.percent ?? "?"}%)`,
+					`compacts on its own at: ${auto === null ? "never for this window (pi's own overflow compaction applies)" : `${auto} tokens`}`,
+					`model-led checkpoints from: ${checkpoint === null ? "?" : `${checkpoint} tokens`}`,
+					`pruning old tool results: ${prune.enabled ? `from ~${prune.triggerTokens} tokens, keeping the last ${prune.keepTurns} turns` : "off"}`,
 					`thinking while compacting: ${config.compactThinking ?? "unchanged"}`,
 				];
 				ctx?.ui?.notify?.(lines.join("\n"), "info");
@@ -314,7 +408,7 @@ export default function autoCompactExtension(pi: ExtensionAPI): void {
 		description:
 			"Compact the conversation context at a logical checkpoint, keeping what `instructions` says the next work needs. " +
 			"The compaction runs right after the current turn ends; with `resume`, work restarts automatically afterwards. " +
-			"Skipped below the context-usage threshold unless `force` is true.",
+			"Skipped below the checkpoint threshold (tokens or % of the model's window) unless `force` is true.",
 		promptSnippet: "auto_compact: compact the context at a logical checkpoint with focused instructions",
 		promptGuidelines: TOOL_GUIDELINES,
 		parameters: {
