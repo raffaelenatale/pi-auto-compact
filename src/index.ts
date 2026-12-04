@@ -28,6 +28,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { pruneConfigFromEnv, planPrune, withStash } from "./prune.ts";
 import { createStash, defaultStashRoot, sweepStash } from "./stash.ts";
+import { formatStats, readStats, recordStat, statsFileFromEnv, summarizeStats, trimStats } from "./stats.ts";
 
 export const REQUEST_EVENT = "auto-compact:request";
 export const RESULT_EVENT = "auto-compact:result";
@@ -210,6 +211,11 @@ export default function autoCompactExtension(pi: ExtensionAPI): void {
 	const config = configFromEnv(process.env);
 	const prune = pruneConfigFromEnv(process.env);
 	const stashRoot = defaultStashRoot(process.env);
+	const statsFile = statsFileFromEnv(process.env);
+	const sessionOf = (ctx: any): string | undefined => {
+		const id = ctx?.sessionManager?.getSessionId?.();
+		return typeof id === "string" ? id : undefined;
+	};
 	let compacting = false;
 	/** Scheduled request; started on agent_settled, when no run is active. */
 	let pending: { request: CompactRequest; instructions?: string } | null = null;
@@ -309,8 +315,20 @@ export default function autoCompactExtension(pi: ExtensionAPI): void {
 			announce({ status: "error", reason: request.reason, detail });
 			return { status: "error", detail };
 		}
+		const before = usageOf(ctx);
+		const recordCompaction = (outcome: "ok" | "error") =>
+			recordStat(statsFile, {
+				t: Date.now(),
+				kind: "compact",
+				session: sessionOf(ctx),
+				source: request.source === "auto" ? "auto" : "requested",
+				outcome,
+				tokensBefore: before.tokens,
+				window: before.window,
+			});
 		const fail = (error: unknown) => {
 			compacting = false;
+			recordCompaction("error");
 			const detail = String((error as Error)?.message ?? error);
 			announce({ status: "error", reason: request.reason, detail });
 			// The caller has already returned: surface late failures to the user.
@@ -332,6 +350,7 @@ export default function autoCompactExtension(pi: ExtensionAPI): void {
 					restoreThinking();
 					compacting = false;
 					autoHold = 0;
+					recordCompaction("ok");
 					announce({ status: "compacted", reason: request.reason, ...resume(request, ctx) });
 				},
 				onError: failAndRestore,
@@ -347,6 +366,7 @@ export default function autoCompactExtension(pi: ExtensionAPI): void {
 	on?.("session_start", (_event, ctx) => {
 		remember(ctx);
 		if (prune.enabled && prune.stash) sweepStash(stashRoot, prune.stashDays);
+		trimStats(statsFile, 90);
 	});
 	for (const name of ["turn_start", "turn_end"]) on?.(name, (_event, ctx) => remember(ctx));
 	// A new run brings fresh usage figures: the pruning estimate no longer applies.
@@ -368,6 +388,7 @@ export default function autoCompactExtension(pi: ExtensionAPI): void {
 		const stash = prune.stash ? createStash(stashRoot, ctx?.sessionManager?.getSessionId?.()) : undefined;
 		if (stash) plan = withStash(plan, prune.headChars, stash);
 		pruned = plan.savedTokens;
+		recordStat(statsFile, { t: Date.now(), kind: "prune", session: sessionOf(ctx), edits: plan.edits.length, savedTokens: plan.savedTokens, contextTokens: plan.contextTokens, stashed: Boolean(stash) });
 		if (ctx?.hasUI) ctx.ui?.notify?.(`auto-compact: ${plan.edits.length} old tool results trimmed, ~${plan.savedTokens} of ~${plan.contextTokens} tokens`, "info");
 		const drafts = plan.edits.map((edit) => ({ type: "context_edit", targetId: edit.targetId, replacement: { content: [{ type: "text", text: edit.text }] } }));
 		return { entries: [...event.entries, ...drafts] };
@@ -393,7 +414,7 @@ export default function autoCompactExtension(pi: ExtensionAPI): void {
 	(globalThis as any).__pi_auto_compact_request = (payload: CompactRequest, ctx?: any) => handle(payload ?? {}, ctx ?? lastCtx);
 
 	pi.registerCommand("auto-compact", {
-		description: "Have the agent write a compaction prompt and compact (`/auto-compact [focus]`), or `/auto-compact status`",
+		description: "Have the agent write a compaction prompt and compact (`/auto-compact [focus]`), `/auto-compact status`, or `/auto-compact stats [days]`",
 		handler: async (rawArgs: unknown, ctx: any) => {
 			remember(ctx);
 			const arg = String(rawArgs ?? "").trim();
@@ -410,6 +431,15 @@ export default function autoCompactExtension(pi: ExtensionAPI): void {
 					`thinking while compacting: ${config.compactThinking ?? "unchanged"}`,
 				];
 				ctx?.ui?.notify?.(lines.join("\n"), "info");
+				return;
+			}
+			const stats = /^stats(?:\s+(\d+))?$/.exec(arg);
+			if (stats) {
+				const days = Math.max(1, Number(stats[1] ?? 7));
+				const text = statsFile
+					? formatStats(summarizeStats(readStats(statsFile, Date.now() - days * 86_400_000)), days)
+					: "auto-compact: stats are off (PI_AUTO_COMPACT_STATS=0)";
+				ctx?.ui?.notify?.(text, "info");
 				return;
 			}
 			// The agent writes the compaction prompt for the focus (default: the most

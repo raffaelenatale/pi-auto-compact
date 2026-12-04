@@ -15,6 +15,7 @@ pi compacts automatically when the context is close to full, and `/compact` summ
 | --- | --- |
 | `/auto-compact [focus]` | Sends a request to the agent: write a compaction prompt for this focus (default: *continue working on the most recent work*) and run it through the `auto_compact` tool. |
 | `/auto-compact status` | Shows whether the extension is enabled, the automatic and checkpoint points for the current window, the context usage and the pruning settings. |
+| `/auto-compact stats [days]` | Sums up the last `days` days (default 7) of real use: pruning batches and estimated tokens trimmed, compactions by kind (automatic, requested, failed) and the context size at which they ran. One JSON line per event in `<agent dir>/auto-compact-stats.jsonl` (owner-only, 90 days kept, no command or file content); `PI_AUTO_COMPACT_STATS=0` records nothing. |
 | `auto_compact` tool | The model compacts on its own at a checkpoint — no user command needed. `instructions` (the prompt it wrote) is required; the compaction runs right after the turn ends. |
 | `auto-compact:request` event | Other extensions request a compaction: `{ reason?, instructions?, force?, resume? }`. Without `instructions`, pi's native summary prompt is used. With `resume`, that message is sent after a successful compaction and the agent continues without the user (max 3 in a row without user input). |
 | `auto-compact:result` event | Outcomes: `compacted \| scheduled \| skipped \| busy \| error`, with `reason` and `detail`. |

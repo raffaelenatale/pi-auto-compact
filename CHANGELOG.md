@@ -2,6 +2,16 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.9.0] - 2026-12-04
+
+### Added
+
+- **`/auto-compact stats [days]`**: totals for the last `days` days (default 7) of pruning batches, tool results and estimated tokens trimmed, and compactions by kind (automatic, requested, failed) with the mean context size at which they ran. Each pruning batch and each compaction appends one JSON line to `<agent dir>/auto-compact-stats.jsonl` (`0600`; session id, counts and token figures only, no command or file content); events older than 90 days are dropped when a session starts and the file has grown past 256 KB. `PI_AUTO_COMPACT_STATS=0` records nothing.
+
+### Changed
+
+- A compaction that follows a pruning batch in the same run is recorded with the context size minus the tokens that batch removed, because pi's own usage figure is stale until the next response.
+
 ## [0.8.0] - 2026-12-04
 
 ### Added
@@ -93,6 +103,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 - First release on GitHub Packages: `/auto-compact` command, `auto-compact:request` / `auto-compact:result` events, threshold and in-flight guards.
 
+[0.9.0]: https://github.com/raffaelenatale/pi-auto-compact/releases/tag/v0.9.0
 [0.8.0]: https://github.com/raffaelenatale/pi-auto-compact/releases/tag/v0.8.0
 [0.7.1]: https://github.com/raffaelenatale/pi-auto-compact/releases/tag/v0.7.1
 [0.7.0]: https://github.com/raffaelenatale/pi-auto-compact/releases/tag/v0.7.0

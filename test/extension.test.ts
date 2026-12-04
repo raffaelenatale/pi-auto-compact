@@ -419,3 +419,61 @@ test("prune: with the stash switched off nothing is written and the stub says to
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+/** Runs `fn` with PI_CODING_AGENT_DIR (and so the stats file) pointing at a fresh directory. */
+async function inFreshAgentDir(fn: (dir: string) => void | Promise<void>) {
+	const dir = mkdtempSync(join(tmpdir(), "auto-compact-ext-"));
+	const previous = process.env.PI_CODING_AGENT_DIR;
+	process.env.PI_CODING_AGENT_DIR = dir;
+	try {
+		await fn(dir);
+	} finally {
+		if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = previous;
+		rmSync(dir, { recursive: true, force: true });
+	}
+}
+
+test("stats: pruning batches and compactions are recorded and summed up by /auto-compact stats", () =>
+	inFreshAgentDir(async (dir) => {
+		const s = setup(0, { usage: { tokens: 250_000, contextWindow: 1_000_000 } });
+		s.ctx.sessionManager = { getSessionId: () => "sess-7" };
+		s.piHandlers.agent_before_settle({ type: "agent_before_settle", outcome: "completed", entries: [], context: { contextEntries: projected(30, 8000) } }, s.ctx);
+		s.settle();
+		s.compactions[0].onComplete({});
+		s.settle();
+		s.compactions[1].onError(new Error("Nothing to compact"));
+		await s.commands["auto-compact"].handler("stats 3", s.ctx);
+		const text = s.notices.at(-1) ?? "";
+		assert.match(text, /last 3 days \(1 session with activity\)/);
+		const pruned = Number(/pruning: 1 batches, \d+ tool results trimmed, ~(\d+) tokens/.exec(text)?.[1]);
+		assert.ok(pruned > 0);
+		// pi's usage figure is stale after pruning, so the compaction is recorded with what pruning removed subtracted
+		assert.match(text, new RegExp(`compactions: 1 automatic, 0 requested, 1 failed; context was ~${250_000 - pruned} tokens on average`));
+		assert.equal(readFileSync(join(dir, "auto-compact-stats.jsonl"), "utf8").trim().split("\n").length, 3);
+	}));
+
+test("stats: a request from the model counts as requested, not automatic", () =>
+	inFreshAgentDir(async () => {
+		const s = setup(80);
+		s.request({ reason: "checkpoint", instructions: "keep the contract" });
+		s.settle();
+		s.compactions[0].onComplete({});
+		await s.commands["auto-compact"].handler("stats", s.ctx);
+		assert.match(s.notices.at(-1) ?? "", /compactions: 0 automatic, 1 requested, 0 failed/);
+	}));
+
+test("stats: PI_AUTO_COMPACT_STATS=0 records nothing and says so", () =>
+	inFreshAgentDir(async (dir) => {
+		process.env.PI_AUTO_COMPACT_STATS = "0";
+		try {
+			const s = setup(0);
+			s.ctx.sessionManager = { getSessionId: () => "sess-8" };
+			s.piHandlers.agent_before_settle({ type: "agent_before_settle", outcome: "completed", entries: [], context: { contextEntries: projected(30, 8000) } }, s.ctx);
+			await s.commands["auto-compact"].handler("stats", s.ctx);
+			assert.match(s.notices.at(-1) ?? "", /stats are off/);
+			assert.equal(existsSync(join(dir, "auto-compact-stats.jsonl")), false);
+		} finally {
+			delete process.env.PI_AUTO_COMPACT_STATS;
+		}
+	}));
